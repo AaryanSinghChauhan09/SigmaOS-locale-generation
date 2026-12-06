@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use locale_generation::{Event, Locale, LocaleGeneration};
+use locale_generation::{installed, Event, Locale, LocaleGeneration};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("sigmaos-locale-generation: {msg}");
@@ -72,8 +72,95 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
+/// `gen` subcommands delegate to sigmaos_mintlocale's real
+/// locale.gen/localedef implementation — no store needed.
+fn gen_command(args: &[String]) -> Option<ExitCode> {
+    if args.first().map(String::as_str) != Some("gen") {
+        return None;
+    }
+    let opt = |flag: &str, default: &str| -> String {
+        args.windows(2)
+            .find(|w| w[0] == flag)
+            .map(|w| w[1].clone())
+            .unwrap_or_else(|| default.to_string())
+    };
+    let sub = args.get(1).map(String::as_str).unwrap_or("");
+    if !matches!(sub, "list" | "generate" | "missing" | "installed") {
+        eprintln!("usage: gen <list|generate|missing|installed> ...");
+        return Some(ExitCode::from(2));
+    }
+    let result = gen_run(args, sub, &opt);
+    Some(match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(e),
+    })
+}
+
+fn gen_run(args: &[String], sub: &str, opt: &dyn Fn(&str, &str) -> String) -> Result<(), String> {
+    match sub {
+        "list" => {
+            let file = args
+                .get(2)
+                .ok_or_else(|| "usage: gen list <locale.gen>".to_string())?;
+            let entries = sigmaos_mintlocale::locale_gen::load(std::path::Path::new(file))
+                .map_err(|e| e.to_string())?;
+            for e in entries.iter().filter(|e| e.enabled) {
+                println!("{}\t{}", e.output_name(), e.codeset);
+            }
+        }
+        "generate" => {
+            let file = args
+                .get(2)
+                .ok_or_else(|| "usage: gen generate <locale.gen> [--target DIR]".to_string())?;
+            let target = opt("--target", "/usr/lib/locale");
+            let entries = sigmaos_mintlocale::locale_gen::load(std::path::Path::new(file))
+                .map_err(|e| e.to_string())?;
+            let produced =
+                sigmaos_mintlocale::locale_gen::generate(&entries, std::path::Path::new(&target))
+                    .map_err(|e| e.to_string())?;
+            println!("generated {} locale(s) into {target}", produced.len());
+            for p in produced {
+                println!("  {p}");
+            }
+        }
+        "missing" => {
+            let file = args
+                .get(2)
+                .ok_or_else(|| "usage: gen missing <locale.gen> [--target DIR]".to_string())?;
+            let target = opt("--target", "/usr/lib/locale");
+            let entries = sigmaos_mintlocale::locale_gen::load(std::path::Path::new(file))
+                .map_err(|e| e.to_string())?;
+            for m in
+                sigmaos_mintlocale::locale_gen::missing(&entries, std::path::Path::new(&target))
+            {
+                println!("{m}");
+            }
+        }
+        "installed" => {
+            let target = opt("--target", "/usr/lib/locale");
+            use std::io::Write;
+            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+            for l in
+                installed::installed(std::path::Path::new(&target)).map_err(|e| e.to_string())?
+            {
+                let _ = writeln!(
+                    out,
+                    "{}{}",
+                    l.name,
+                    if l.is_archive { "\t(archive)" } else { "" }
+                );
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = gen_command(&args) {
+        return code;
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         usage();
     }

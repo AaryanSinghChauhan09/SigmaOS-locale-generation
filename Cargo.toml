@@ -5,6 +5,12 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 description = "SigmaOS locale-generation component - localization"
 
+[dependencies]
+sigmaos_mintlocale = { path = "../SigmaOS-mintlocale" }
+
+[dev-dependencies]
+tempfile = "3"
+
 [lib]
 name = "locale_generation"
 path = "src/lib.rs"

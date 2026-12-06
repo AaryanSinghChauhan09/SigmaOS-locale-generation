@@ -7,6 +7,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+pub mod installed;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Locale {
     pub id: String,
