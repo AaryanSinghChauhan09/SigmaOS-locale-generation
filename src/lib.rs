@@ -349,7 +349,7 @@ fn looks_like_locale(tok: &str) -> bool {
 /// Is this comment line actually a commented-out locale entry?
 fn is_commented_locale(line: &str) -> bool {
     line.strip_prefix('#')
-        .map(|r| looks_like_locale(r.trim().split_whitespace().next().unwrap_or("")))
+        .map(|r| looks_like_locale(r.split_whitespace().next().unwrap_or("")))
         .unwrap_or(false)
 }
 
