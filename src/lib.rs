@@ -1,242 +1,442 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-locale-generation: locale generation component model.
+//! SigmaOS-locale-generation: real locale.gen management.
 //!
-//! Real implementation: locales, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Parses and edits `/etc/locale.gen` (`SIGMAOS_LOCALE_GEN_FILE`
+//! override): commented `# locale CHARSET` lines are disabled,
+//! uncommented are enabled. `enable`/`disable` rewrite the file;
+//! `generate` runs the real `locale-gen` binary
+//! (`SIGMAOS_LOCALE_GEN_BIN`); `available` lists `locale -a`;
+//! `supported` reads `/usr/share/i18n/SUPPORTED`. Default locale is
+//! read/written via `/etc/default/locale` (`LANG=`).
 
-use std::collections::BTreeMap;
 use std::fmt;
-
-pub mod installed;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Locale {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
+use std::path::PathBuf;
+use std::process::Command;
 
 #[derive(Debug)]
-pub enum LocaleGenerationError {
-    EmptyLocaleName,
-    DuplicateLocale(String),
-    EmptyEventSubject,
+pub enum LocaleError {
     Io(std::io::Error),
-    CorruptLine(usize),
+    BackendNotFound(&'static str),
+    BackendFailed { tool: &'static str, stderr: String },
+    InvalidLocale(String),
+    Parse(String),
 }
 
-impl fmt::Display for LocaleGenerationError {
+impl fmt::Display for LocaleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptyLocaleName => write!(f, "locale name must not be empty"),
-            Self::DuplicateLocale(id) => write!(f, "duplicate locale {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
             Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+            Self::BackendNotFound(t) => write!(f, "{t} not found"),
+            Self::BackendFailed { tool, stderr } => {
+                write!(f, "{tool} failed: {}", stderr.trim())
+            }
+            Self::InvalidLocale(l) => write!(f, "invalid locale name {l:?}"),
+            Self::Parse(m) => write!(f, "parse error: {m}"),
         }
     }
 }
 
-impl std::error::Error for LocaleGenerationError {}
+impl std::error::Error for LocaleError {}
 
-pub struct LocaleGeneration {
+impl From<std::io::Error> for LocaleError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// One locale.gen line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocaleEntry {
+    /// Locale name as written (`en_US.UTF-8`, `aa_DJ`).
     pub name: String,
-    locales: BTreeMap<String, Locale>,
-    events: BTreeMap<String, Event>,
+    /// Character set (`UTF-8`, `ISO-8859-1`, ...). Empty if line had none.
+    pub charset: String,
+    /// Whether the line is uncommented (will be generated).
+    pub enabled: bool,
+    /// 1-based line number in the file.
+    pub line: usize,
 }
 
-impl LocaleGeneration {
-    pub fn new(name: impl Into<String>) -> Self {
+/// Validate a locale name loosely: `C`, `POSIX`, `xx`, `xx_YY`,
+/// `xx_YY.CHARSET`, `xx@modifier` forms.
+pub fn validate_locale(name: &str) -> Result<(), LocaleError> {
+    let n = name.trim();
+    if n.is_empty() || n.len() > 64 {
+        return Err(LocaleError::InvalidLocale(name.to_string()));
+    }
+    if n == "C" || n == "POSIX" {
+        return Ok(());
+    }
+    // lang[_territory][.codeset][@modifier]
+    let core = n.split(['@', '.']).next().unwrap_or("");
+    let parts: Vec<&str> = core.split('_').collect();
+    let lang_ok = parts[0].len() == 2 && parts[0].chars().all(|c| c.is_ascii_lowercase());
+    let terr_ok = parts.len() <= 2
+        && parts
+            .get(1)
+            .map(|t| t.len() == 2 && t.chars().all(|c| c.is_ascii_uppercase()))
+            .unwrap_or(true);
+    if lang_ok && terr_ok {
+        Ok(())
+    } else {
+        Err(LocaleError::InvalidLocale(name.to_string()))
+    }
+}
+
+/// locale.gen backend.
+pub struct LocaleGen {
+    file: PathBuf,
+    supported: PathBuf,
+    default_locale: PathBuf,
+    gen_bin: PathBuf,
+    locale_bin: PathBuf,
+}
+
+impl LocaleGen {
+    pub fn new() -> Self {
         Self {
-            name: name.into(),
-            locales: BTreeMap::new(),
-            events: BTreeMap::new(),
+            file: std::env::var_os("SIGMAOS_LOCALE_GEN_FILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/etc/locale.gen")),
+            supported: std::env::var_os("SIGMAOS_SUPPORTED_LOCALES")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/usr/share/i18n/SUPPORTED")),
+            default_locale: std::env::var_os("SIGMAOS_DEFAULT_LOCALE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/etc/default/locale")),
+            gen_bin: std::env::var_os("SIGMAOS_LOCALE_GEN_BIN")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("locale-gen")),
+            locale_bin: std::env::var_os("SIGMAOS_LOCALE_BIN")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("locale")),
         }
     }
 
-    pub fn add_locale(&mut self, item: Locale) -> Result<(), LocaleGenerationError> {
-        if item.name.trim().is_empty() {
-            return Err(LocaleGenerationError::EmptyLocaleName);
-        }
-        let id = item.id.clone();
-        if self.locales.contains_key(&id) {
-            return Err(LocaleGenerationError::DuplicateLocale(id.clone()));
-        }
-        self.locales.insert(id, item);
-        Ok(())
-    }
-
-    pub fn locale_count(&self) -> usize {
-        self.locales.len()
-    }
-
-    pub fn get_locale(&self, id: &str) -> Option<&Locale> {
-        self.locales.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), LocaleGenerationError> {
-        if event.subject.trim().is_empty() {
-            return Err(LocaleGenerationError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn locales(&self) -> impl Iterator<Item = &Locale> {
-        self.locales.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.locales.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, LocaleGenerationError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
+    /// Parse locale.gen into entries (skips pure comments/blank).
+    pub fn entries(&self) -> Result<Vec<LocaleEntry>, LocaleError> {
+        let text = match std::fs::read_to_string(&self.file) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(LocaleGenerationError::Io(e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || LocaleGenerationError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_locale(Locale {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
+        let mut out = Vec::new();
+        for (i, raw) in text.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') && !is_commented_locale(line) {
+                // distinguish "# comment" prose from "# locale charset"
+                if line.starts_with('#') && !is_commented_locale(line) {
+                    continue;
                 }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
+            }
+            if line.is_empty() {
+                continue;
+            }
+            let (enabled, body) = if let Some(rest) = line.strip_prefix('#') {
+                (false, rest.trim())
+            } else {
+                (true, line)
+            };
+            // Only locale-shaped lines: first token looks like a locale.
+            let mut it = body.split_whitespace();
+            let Some(name) = it.next() else { continue };
+            if !looks_like_locale(name) {
+                continue;
+            }
+            let charset = it.next().unwrap_or("").to_string();
+            out.push(LocaleEntry {
+                name: name.to_string(),
+                charset,
+                enabled,
+                line: i + 1,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Enabled locale names.
+    pub fn enabled(&self) -> Result<Vec<String>, LocaleError> {
+        Ok(self
+            .entries()?
+            .into_iter()
+            .filter(|e| e.enabled)
+            .map(|e| e.name)
+            .collect())
+    }
+
+    /// `locale -a` output — compiled locales on the system.
+    pub fn available(&self) -> Result<Vec<String>, LocaleError> {
+        let out = Command::new(&self.locale_bin)
+            .arg("-a")
+            .output()
+            .map_err(|_| LocaleError::BackendNotFound("locale"))?;
+        if !out.status.success() {
+            return Err(LocaleError::BackendFailed {
+                tool: "locale",
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Parse `/usr/share/i18n/SUPPORTED` — locale + charsets.
+    pub fn supported(&self) -> Result<Vec<(String, Vec<String>)>, LocaleError> {
+        let text = match std::fs::read_to_string(&self.supported) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let mut it = t.split_whitespace();
+            let Some(name) = it.next() else { continue };
+            let charsets: Vec<String> = it.map(str::to_string).collect();
+            out.push((name.to_string(), charsets));
+        }
+        Ok(out)
+    }
+
+    /// Enable `name` with `charset` (default UTF-8): uncomment an
+    /// existing disabled line, or append a new one.
+    pub fn enable(&self, name: &str, charset: Option<&str>) -> Result<(), LocaleError> {
+        validate_locale(name)?;
+        let charset = charset.unwrap_or("UTF-8");
+        let mut lines: Vec<String> = std::fs::read_to_string(&self.file)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        // Find commented entry for this locale.
+        for l in lines.iter_mut() {
+            let t = l.trim();
+            if let Some(rest) = t.strip_prefix('#') {
+                let body = rest.trim();
+                if body.split_whitespace().next() == Some(name) {
+                    *l = format!("{name} {charset}");
+                    return self.write(&lines);
                 }
-                _ => return Err(bad()),
             }
         }
-        Ok(store)
+        lines.push(format!("{name} {charset}"));
+        self.write(&lines)
     }
+
+    /// Disable `name`: comment out its enabled line(s).
+    pub fn disable(&self, name: &str) -> Result<bool, LocaleError> {
+        validate_locale(name)?;
+        let mut lines: Vec<String> = std::fs::read_to_string(&self.file)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let mut changed = false;
+        for l in lines.iter_mut() {
+            let t = l.trim();
+            if !t.starts_with('#') && t.split_whitespace().next() == Some(name) {
+                *l = format!("# {}", t);
+                changed = true;
+            }
+        }
+        if changed {
+            self.write(&lines)?;
+        }
+        Ok(changed)
+    }
+
+    /// Default locale from /etc/default/locale (`LANG=` line).
+    pub fn default_locale(&self) -> Result<Option<String>, LocaleError> {
+        let text = match std::fs::read_to_string(&self.default_locale) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        for line in text.lines() {
+            if let Some(v) = line.trim().strip_prefix("LANG=") {
+                let v = v.trim().trim_matches('"').trim_matches('\'');
+                if !v.is_empty() {
+                    return Ok(Some(v.to_string()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Set default locale (`LANG=`) in /etc/default/locale,
+    /// preserving other assignments.
+    pub fn set_default_locale(&self, name: &str) -> Result<(), LocaleError> {
+        validate_locale(name)?;
+        let mut lines: Vec<String> = std::fs::read_to_string(&self.default_locale)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let mut found = false;
+        for l in lines.iter_mut() {
+            if l.trim_start().starts_with("LANG=") {
+                *l = format!("LANG={name}");
+                found = true;
+            }
+        }
+        if !found {
+            lines.push(format!("LANG={name}"));
+        }
+        if let Some(parent) = self.default_locale.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&self.default_locale, lines.join("\n") + "\n")?;
+        Ok(())
+    }
+
+    /// Run `locale-gen` (optionally for specific locales).
+    pub fn generate(&self, locales: &[String]) -> Result<String, LocaleError> {
+        let mut args: Vec<&str> = Vec::new();
+        let refs: Vec<&str> = locales.iter().map(String::as_str).collect();
+        args.extend(refs);
+        let out = Command::new(&self.gen_bin)
+            .args(&args)
+            .output()
+            .map_err(|_| LocaleError::BackendNotFound("locale-gen"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        if !out.status.success() {
+            return Err(LocaleError::BackendFailed {
+                tool: "locale-gen",
+                stderr: if stderr.is_empty() { stdout } else { stderr },
+            });
+        }
+        Ok(if stdout.is_empty() { stderr } else { stdout })
+    }
+
+    fn write(&self, lines: &[String]) -> Result<(), LocaleError> {
+        if let Some(parent) = self.file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&self.file, lines.join("\n") + "\n")?;
+        Ok(())
+    }
+}
+
+impl Default for LocaleGen {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Heuristic: does this token look like a locale name (not prose)?
+fn looks_like_locale(tok: &str) -> bool {
+    let core = tok.split(['@', '.']).next().unwrap_or("");
+    if core == "C" || core == "POSIX" {
+        return true;
+    }
+    let parts: Vec<&str> = core.split('_').collect();
+    parts[0].len() == 2
+        && parts[0].chars().all(|c| c.is_ascii_lowercase())
+        && parts
+            .get(1)
+            .map(|t| t.len() == 2 && t.chars().all(|c| c.is_ascii_uppercase()))
+            .unwrap_or(true)
+}
+
+/// Is this comment line actually a commented-out locale entry?
+fn is_commented_locale(line: &str) -> bool {
+    line.strip_prefix('#')
+        .map(|r| looks_like_locale(r.trim().split_whitespace().next().unwrap_or("")))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_locale(id: &str, name: &str) -> Locale {
-        Locale {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
-    }
+    const SAMPLE: &str = "\
+# comment line
+# en_US.UTF-8 UTF-8
+fr_FR.UTF-8 UTF-8
+# de_DE ISO-8859-1
+C.UTF-8 UTF-8
+";
 
     #[test]
-    fn test_create() {
-        let m = LocaleGeneration::new("LocaleGeneration");
-        assert_eq!(m.name, "LocaleGeneration");
-        assert_eq!(m.locale_count(), 0);
-        assert_eq!(m.event_count(), 0);
-    }
-
-    #[test]
-    fn test_add_locale() {
-        let mut m = LocaleGeneration::new("LocaleGeneration");
-        m.add_locale(sample_locale("a1", "Alpha")).unwrap();
-        assert_eq!(m.locale_count(), 1);
-        assert!(m.get_locale("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = LocaleGeneration::new("LocaleGeneration");
-        assert!(m.add_locale(sample_locale("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = LocaleGeneration::new("LocaleGeneration");
-        m.add_locale(sample_locale("x", "One")).unwrap();
-        assert!(m.add_locale(sample_locale("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = LocaleGeneration::new("LocaleGeneration");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
+    fn test_entries_parse() {
+        let dir = std::env::temp_dir().join(format!("sigmaos-loc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("locale.gen");
+        std::fs::write(&f, SAMPLE).unwrap();
+        let lg = LocaleGen {
+            file: f.clone(),
+            supported: PathBuf::from("/nonexistent"),
+            default_locale: dir.join("locale"),
+            gen_bin: PathBuf::from("/bin/true"),
+            locale_bin: PathBuf::from("/bin/true"),
         };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
+        let es = lg.entries().unwrap();
+        assert_eq!(es.len(), 4);
+        assert!(es.iter().any(|e| e.name == "en_US.UTF-8" && !e.enabled));
+        assert!(es.iter().any(|e| e.name == "fr_FR.UTF-8" && e.enabled));
+        assert!(es.iter().any(|e| e.name == "C.UTF-8" && e.enabled));
+        assert_eq!(lg.enabled().unwrap(), ["fr_FR.UTF-8", "C.UTF-8"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_enable_disable() {
+        let dir = std::env::temp_dir().join(format!("sigmaos-loc2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("locale.gen");
+        std::fs::write(&f, SAMPLE).unwrap();
+        let lg = LocaleGen {
+            file: f.clone(),
+            supported: PathBuf::from("/nonexistent"),
+            default_locale: dir.join("locale"),
+            gen_bin: PathBuf::from("/bin/true"),
+            locale_bin: PathBuf::from("/bin/true"),
         };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+        lg.enable("en_US.UTF-8", None).unwrap();
+        assert!(lg.enabled().unwrap().contains(&"en_US.UTF-8".to_string()));
+        assert!(lg.disable("en_US.UTF-8").unwrap());
+        assert!(!lg.enabled().unwrap().contains(&"en_US.UTF-8".to_string()));
+        // enable a new locale appends
+        lg.enable("ja_JP.UTF-8", None).unwrap();
+        assert!(lg.enabled().unwrap().contains(&"ja_JP.UTF-8".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_validate() {
+        assert!(validate_locale("en_US.UTF-8").is_ok());
+        assert!(validate_locale("C").is_ok());
+        assert!(validate_locale("fr_FR@euro").is_ok());
+        assert!(validate_locale("EN_us").is_err());
+        assert!(validate_locale("toolongname_xx").is_err());
+    }
+
+    #[test]
+    fn test_default_locale_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("sigmaos-loc3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("locale");
+        std::fs::write(&f, "LANG=C.UTF-8\nLC_ALL=\n").unwrap();
+        let lg = LocaleGen {
+            file: dir.join("locale.gen"),
+            supported: PathBuf::from("/nonexistent"),
+            default_locale: f.clone(),
+            gen_bin: PathBuf::from("/bin/true"),
+            locale_bin: PathBuf::from("/bin/true"),
+        };
+        assert_eq!(lg.default_locale().unwrap().as_deref(), Some("C.UTF-8"));
+        lg.set_default_locale("en_US.UTF-8").unwrap();
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(text.contains("LANG=en_US.UTF-8"));
+        assert!(text.contains("LC_ALL="));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
