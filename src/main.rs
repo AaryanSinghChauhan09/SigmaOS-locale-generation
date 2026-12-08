@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-locale-generation — locale.gen CLI.
 //!
 //! Commands:
