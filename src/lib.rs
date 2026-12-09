@@ -441,3 +441,4 @@ C.UTF-8 UTF-8
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+pub mod installed;
