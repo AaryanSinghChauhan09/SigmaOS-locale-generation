@@ -89,6 +89,7 @@ dependencies = [
 [[package]]
 name = "sigmaos_mintlocale"
 version = "0.1.0"
+source = "git+https://github.com/AaryanSinghChauhan09/SigmaOS-mintlocale.git?rev=ecb06fed15e3dc4fcfd8178b9fee7f4035b794da#ecb06fed15e3dc4fcfd8178b9fee7f4035b794da"
 
 [[package]]
 name = "tempfile"

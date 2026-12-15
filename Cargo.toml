@@ -6,7 +6,7 @@ license = "GPL-3.0-or-later"
 description = "SigmaOS locale-generation component - localization"
 
 [dependencies]
-sigmaos_mintlocale = { path = "../SigmaOS-mintlocale" }
+sigmaos_mintlocale = { git = "https://github.com/AaryanSinghChauhan09/SigmaOS-mintlocale.git", rev = "ecb06fed15e3dc4fcfd8178b9fee7f4035b794da" }
 
 [dev-dependencies]
 tempfile = "3"
