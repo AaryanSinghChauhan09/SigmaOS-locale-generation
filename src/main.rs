@@ -23,9 +23,7 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-locale-generation <command>\n\
+const USAGE: &str = "usage: sigmaos-locale-generation <command>\n\
          \n\
          commands:\n\
          \x20 list\n\
@@ -34,15 +32,22 @@ fn usage() -> ! {
          \x20 enable NAME [CHARSET]\n\
          \x20 disable NAME\n\
          \x20 default [NAME]\n\
-         \x20 generate [LOCALE...]"
-    );
+         \x20 generate [LOCALE...]";
+
+fn usage() -> ! {
+    eprintln!("{USAGE}");
     std::process::exit(2);
+}
+
+fn help() -> ! {
+    println!("{USAGE}");
+    std::process::exit(0);
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        usage();
+        help();
     }
     let lg = LocaleGen::new();
     match args[0].as_str() {
