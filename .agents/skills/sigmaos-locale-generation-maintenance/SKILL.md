@@ -1,6 +1,6 @@
 ---
 name: sigmaos-locale-generation-maintenance
-description: Maintain SigmaOS-locale-generation (system): Locale Generation
+description: "Maintain SigmaOS-locale-generation (system): Locale Generation"
 ---
 
 # SigmaOS-locale-generation Maintenance & Parity Skill
