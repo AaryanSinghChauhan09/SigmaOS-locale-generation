@@ -7,7 +7,7 @@ description = "Locale Generation"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-locale-generation"]
 depends_on = []
 
 [maturity]
