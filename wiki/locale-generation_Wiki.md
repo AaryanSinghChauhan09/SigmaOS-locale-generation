@@ -4,7 +4,7 @@ Locale Generation
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-locale-generation`
 - **Maturity:** Implemented
 - **Language:** rust
 
