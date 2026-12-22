@@ -3,7 +3,7 @@ name = "SigmaOS-locale-generation"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "SigmaOS locale-generation component - localization"
+description = "Real locale.gen management."
 
 [dependencies]
 sigmaos_mintlocale = { git = "https://github.com/AaryanSinghChauhan09/SigmaOS-mintlocale.git", rev = "ecb06fed15e3dc4fcfd8178b9fee7f4035b794da" }
