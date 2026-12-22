@@ -1,6 +1,6 @@
 # SigmaOS-locale-generation
 
-- **Description:** Locale Generation
+- **Description:** Real locale.gen management.
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 3 source file(s), ~667 non-empty LOC
 - **Tests:** `tests/` present

@@ -1,10 +1,10 @@
 # SigmaOS-locale-generation
 
-Locale Generation
+Real locale.gen management.
 
 ## Overview
 
-`SigmaOS-locale-generation` — Locale Generation. It follows the fleet-wide
+`SigmaOS-locale-generation` — Real locale.gen management.. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 

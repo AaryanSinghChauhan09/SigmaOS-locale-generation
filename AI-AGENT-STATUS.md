@@ -7,7 +7,7 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 ## Current working status
 
 - **Component:** SigmaOS-locale-generation
-- **Description:** Locale Generation
+- **Description:** Real locale.gen management.
 - **Implementation:** Rust — 4 source file(s), ~677 LOC + 1 shell script(s), ~77 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 3

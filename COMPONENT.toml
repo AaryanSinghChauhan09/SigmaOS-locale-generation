@@ -3,7 +3,7 @@ name = "SigmaOS-locale-generation"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "Locale Generation"
+description = "Real locale.gen management."
 upstream = []
 
 [contract]

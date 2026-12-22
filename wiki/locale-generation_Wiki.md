@@ -1,6 +1,6 @@
 # SigmaOS-locale-generation Component Wiki
 
-Locale Generation
+Real locale.gen management.
 
 ## Component contract
 
