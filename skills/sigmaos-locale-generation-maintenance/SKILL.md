@@ -20,7 +20,7 @@ Use this skill whenever modifying `SigmaOS-locale-generation` code, tests, manif
 | **Language** | rust |
 | **License** | GPL-3.0-or-later |
 | **Tier** | Tier 2 |
-| **Provides** | "component" |
+| **Provides** | "sigmaos-locale-generation" |
 | **Depends on** | None declared |
 
 ## 2. Current Status
